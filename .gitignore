@@ -1,0 +1,4 @@
+api2-state.json
+.api2-operator-key
+__pycache__/
+*.log
