@@ -117,5 +117,34 @@ check("audit hash chain verifies", api.verify_audit())
 api.audit[0]["data"]["name"] = "Forged"
 check("tampered audit detected", not api.verify_audit())
 
+
+# concurrency: fifty requests, one allowance, reserve before delivery
+import threading
+for trial in range(5):
+    cap_api = API2(operator_key=b"demo-operator-key")
+    cap_api.register_agent("did:sovereign:agent:racer", "Racer")
+    cap_grant = cap_api.issue_grant("did:sovereign:agent:racer", 4, 1,
+                                    ["api"], 3600)
+    cap_props = [cap_api.propose(cap_grant, 1, "api", f"race-{trial}-{i}")
+                 for i in range(50)]
+    approved = []
+    def race(pid):
+        try:
+            cap_api.approve(pid, "mai")
+            approved.append(pid)
+        except Denied:
+            pass
+    threads = [threading.Thread(target=race, args=(pid,))
+               for pid in cap_props]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    check(f"50 concurrent requests, 4-unit allowance, exactly 4 approved "
+          f"(trial {trial})",
+          len(approved) == 4
+          and cap_api.grants[cap_grant]["spent"] == 4.0
+          and cap_api.verify_audit())
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)

@@ -11,6 +11,7 @@ Demo HMAC receipts; production signing is the operator's key.
 import hashlib
 import hmac
 import json
+import threading
 import time
 import uuid
 
@@ -39,6 +40,12 @@ class API2:
         self.proposals = {}    # proposal_id -> proposal
         self.audit = []        # hash-chained entries
         self.toll_ledger = []  # recorded tolls, never collected in API 2
+        # One lock around every state change. The HTTP server is
+        # threaded, so check-and-reserve in approve() must be atomic:
+        # fifty concurrent requests against one allowance must not
+        # all read the same untouched budget and all run while only
+        # a few settle. Reserve before delivery, under the lock.
+        self._lock = threading.RLock()
 
     # ---------- audit ----------
     def _log(self, event, data):
@@ -89,7 +96,7 @@ class API2:
             return False
 
     # ---------- identity ----------
-    def register_agent(self, did, name):
+    def _register_agent_locked(self, did, name):
         if not did.startswith("did:"):
             raise Denied("agent identity must be a DID")
         if did in self.agents:
@@ -98,7 +105,7 @@ class API2:
         self._log("agent.registered", {"did": did, "name": name})
         return self._receipt({"type": "agent", "did": did, "name": name})
 
-    def kill_agent(self, did):
+    def _kill_agent_locked(self, did):
         self._agent(did)["killed"] = True
         self._log("agent.killed", {"did": did})
 
@@ -108,7 +115,7 @@ class API2:
         return self.agents[did]
 
     # ---------- grants: authority only narrows ----------
-    def issue_grant(self, did, budget, per_action_cap, purposes, ttl_seconds,
+    def _issue_grant_locked(self, did, budget, per_action_cap, purposes, ttl_seconds,
                     parent_grant_id=None):
         agent = self._agent(did)
         if agent["killed"]:
@@ -141,7 +148,7 @@ class API2:
                                    "cap": per_action_cap, "purposes": list(purposes)})
         return gid
 
-    def revoke_grant(self, grant_id):
+    def _revoke_grant_locked(self, grant_id):
         g = self.grants.get(grant_id)
         if g is None:
             raise Denied("unknown grant")
@@ -149,7 +156,7 @@ class API2:
         self._log("grant.revoked", {"grant": grant_id})
 
     # ---------- propose / check / approve ----------
-    def propose(self, grant_id, amount, purpose, idempotency_key):
+    def _propose_locked(self, grant_id, amount, purpose, idempotency_key):
         g = self.grants.get(grant_id)
         if g is None:
             raise Denied("unknown grant")
@@ -196,7 +203,7 @@ class API2:
                 return False, "unresolved unknown-state proposal blocks approval"
         return True, "within grant"
 
-    def approve(self, proposal_id, approver, collective=False):
+    def _approve_locked(self, proposal_id, approver, collective=False):
         p = self.proposals.get(proposal_id)
         if p is None:
             raise Denied("unknown proposal")
@@ -222,20 +229,20 @@ class API2:
                               "purpose": p["purpose"], "approver": approver,
                               "toll_recorded": toll})
 
-    def mark_unknown(self, proposal_id):
+    def _mark_unknown_locked(self, proposal_id):
         """Settlement outcome not confirmed. Blocks further approvals."""
         p = self.proposals[proposal_id]
         p["state"] = "unknown"
         self._log("action.unknown", {"proposal": proposal_id})
 
     # ---------- persistence ----------
-    def export_state(self):
+    def _export_state_locked(self):
         """Whole store as JSON-safe dict. The operator key is never exported."""
         return {"agents": self.agents, "grants": self.grants,
                 "proposals": self.proposals, "audit": self.audit,
                 "toll_ledger": self.toll_ledger}
 
-    def import_state(self, state):
+    def _import_state_locked(self, state):
         self.agents = state.get("agents", {})
         self.grants = state.get("grants", {})
         self.proposals = state.get("proposals", {})
@@ -244,7 +251,7 @@ class API2:
         if not self.verify_audit():
             raise Denied("stored audit chain does not verify; refusing to load")
 
-    def reconcile(self, proposal_id, settled: bool):
+    def _reconcile_locked(self, proposal_id, settled: bool):
         """External anchor resolves an unknown. Refund budget if not settled."""
         p = self.proposals[proposal_id]
         if p["state"] != "unknown":
@@ -256,3 +263,48 @@ class API2:
             self.grants[p["grant"]]["spent"] -= p["amount"]
         self._log("action.reconciled", {"proposal": proposal_id, "settled": settled})
         return p["state"]
+
+    # ---------- locked public surface ----------
+    def register_agent(self, did, name):
+        with self._lock:
+            return self._register_agent_locked(did, name)
+
+    def kill_agent(self, did):
+        with self._lock:
+            return self._kill_agent_locked(did)
+
+    def issue_grant(self, did, budget, per_action_cap, purposes, ttl_seconds,
+                    parent_grant_id=None):
+        with self._lock:
+            return self._issue_grant_locked(did, budget, per_action_cap,
+                                            purposes, ttl_seconds,
+                                            parent_grant_id)
+
+    def revoke_grant(self, grant_id):
+        with self._lock:
+            return self._revoke_grant_locked(grant_id)
+
+    def propose(self, grant_id, amount, purpose, idempotency_key):
+        with self._lock:
+            return self._propose_locked(grant_id, amount, purpose,
+                                        idempotency_key)
+
+    def approve(self, proposal_id, approver, collective=False):
+        with self._lock:
+            return self._approve_locked(proposal_id, approver, collective)
+
+    def mark_unknown(self, proposal_id):
+        with self._lock:
+            return self._mark_unknown_locked(proposal_id)
+
+    def export_state(self):
+        with self._lock:
+            return self._export_state_locked()
+
+    def import_state(self, state):
+        with self._lock:
+            return self._import_state_locked(state)
+
+    def reconcile(self, proposal_id, settled: bool):
+        with self._lock:
+            return self._reconcile_locked(proposal_id, settled)
